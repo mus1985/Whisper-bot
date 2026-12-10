@@ -1,6 +1,6 @@
 """
 Whisper - 18+ AI Companion Telegram Bot - v1 starter
-Free: 10 text messages/day, pre-made characters only
+Free: 10 text messages/day + 1 pic a day, pre-made characters only
 Plus 499 Stars/mo: unlimited text, create own character
 Premium 999 Stars/mo: + voice
 Ultimate 1499 Stars/mo: + pics and 1-5 sec videos, 30 pics + 20 videos/mo included
@@ -26,6 +26,7 @@ TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
 
 FREE_DAILY_LIMIT = 10
+FREE_PICS_PER_DAY = 1
 
 # Stars prices, matching the agreed plan
 PRICES = {
@@ -57,9 +58,15 @@ def init_db():
             last_day TEXT,
             credits INTEGER DEFAULT 0,
             pics_left INTEGER DEFAULT 0,
-            videos_left INTEGER DEFAULT 0
+            videos_left INTEGER DEFAULT 0,
+            pics_today INTEGER DEFAULT 0
         )"""
     )
+    # migrate old DBs that don't have pics_today yet
+    try:
+        conn.execute("ALTER TABLE users ADD COLUMN pics_today INTEGER DEFAULT 0")
+    except Exception:
+        pass
     conn.commit()
     conn.close()
 
@@ -78,7 +85,7 @@ def get_user(user_id):
     # reset daily count on a new day
     if row["last_day"] != str(date.today()):
         conn.execute(
-            "UPDATE users SET messages_today=0, last_day=? WHERE user_id=?",
+            "UPDATE users SET messages_today=0, pics_today=0, last_day=? WHERE user_id=?",
             (str(date.today()), user_id),
         )
         conn.commit()
@@ -126,6 +133,24 @@ async def get_ai_reply(character, user_text):
         return f"Sorry, I had a little hiccup replying just now. Try again in a moment. ({e})"
 
 
+async def generate_pic(character):
+    """Generate 1 portrait pic of the character. Free pic is a clothed taster pic."""
+    char = CHARACTERS.get(character, CHARACTERS["mia"])
+    if not OPENAI_API_KEY:
+        return None
+    import httpx
+    from openai import AsyncOpenAI
+    http_client = httpx.AsyncClient(timeout=120)
+    client = AsyncOpenAI(api_key=OPENAI_API_KEY, http_client=http_client)
+    resp = await client.images.generate(
+        model="dall-e-3",
+        prompt=f"Photorealistic portrait of a fictional adult woman, {char['name']}, {char['desc']} Fully clothed, stylish outfit, warm smile, looking at camera, soft lighting, high quality photo.",
+        size="1024x1024",
+        n=1,
+    )
+    return resp.data[0].url
+
+
 # --- Telegram handlers (python-telegram-bot v20+) ---
 # Imported lazily so the file can be read without the lib installed
 try:
@@ -158,7 +183,7 @@ try:
             for key, c in CHARACTERS.items()
         ]
         kb.append([InlineKeyboardButton("See plans / Upgrade", callback_data="plans")])
-        text = "Pick a character to chat with:\n\nFree: 10 messages a day, text only.\nPlus 499 Stars/mo: unlimited + create your own.\nPremium 999 Stars/mo: + voice.\nUltimate 1499 Stars/mo: + pics and short videos."
+        text = "Pick a character to chat with:\n\nFree: 10 messages a day + 1 pic a day. Send /pic to get your free pic.\nPlus 499 Stars/mo: unlimited + create your own.\nPremium 999 Stars/mo: + voice.\nUltimate 1499 Stars/mo: + pics and short videos."
         if update.callback_query:
             await update.callback_query.edit_message_text(text, reply_markup=InlineKeyboardMarkup(kb))
         else:
@@ -219,6 +244,36 @@ try:
         # with TTS in the user's chosen voice, and if ultimate, offer pics/videos
         # using credits (pic 5 credits, video 20 credits).
 
+    async def pic_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+        user = get_user(update.effective_user.id)
+        if not user["is_adult"]:
+            await update.message.reply_text("Please tap /start and confirm you are 18+ first.")
+            return
+        # Free: 1 pic a day. Ultimate: use monthly pics_left. Plus/Premium: need Ultimate for pics.
+        if user["tier"] == "free":
+            if user.get("pics_today", 0) >= FREE_PICS_PER_DAY:
+                await update.message.reply_text("You've used your 1 free pic for today. Upgrade to Ultimate (1499 Stars/mo) for 30 pics a month - tap /start then See plans.")
+                return
+        elif user["tier"] == "ultimate":
+            if user.get("pics_left", 0) <= 0:
+                await update.message.reply_text("You've used your pics for this month. Buy extra credits to get more.")
+                return
+        else:
+            await update.message.reply_text("Pics are on Ultimate (1499 Stars/mo). Free users get 1 pic a day - tap /start then See plans to upgrade.")
+            return
+        await update.message.reply_text("Making your pic, one sec...")
+        url = await generate_pic(user["character"])
+        if not url:
+            await update.message.reply_text("Sorry, I couldn't make a pic just now. Try again in a moment.")
+            return
+        conn = sqlite3.connect(DB_PATH)
+        if user["tier"] == "free":
+            conn.execute("UPDATE users SET pics_today=pics_today+1 WHERE user_id=?", (update.effective_user.id,))
+        else:
+            conn.execute("UPDATE users SET pics_left=pics_left-1 WHERE user_id=?", (update.effective_user.id,))
+        conn.commit(); conn.close()
+        await update.message.reply_photo(photo=url, caption=f"Here's {CHARACTERS.get(user['character'], CHARACTERS['mia'])['name']} for you.")
+
     async def precheckout(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.pre_checkout_query.answer(ok=True)
 
@@ -226,6 +281,7 @@ try:
         init_db()
         app = Application.builder().token(TELEGRAM_TOKEN).build()
         app.add_handler(CommandHandler("start", start))
+        app.add_handler(CommandHandler("pic", pic_command))
         app.add_handler(CallbackQueryHandler(on_button))
         app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_message))
         app.add_handler(PreCheckoutQueryHandler(precheckout))
