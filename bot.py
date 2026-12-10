@@ -37,10 +37,10 @@ PRICES = {
 
 # Pre-made characters - all fictional adults, 18+
 CHARACTERS = {
-    "mia": {"name": "Mia", "desc": "Warm, playful, flirty. Loves music and late night chats.", "voice": "alloy"},
-    "sofia": {"name": "Sofia", "desc": "Confident, teasing, direct. Loves travel and cooking.", "voice": "nova"},
-    "alex": {"name": "Alex", "desc": "Chilled, funny, easy to talk to. Loves films and gaming.", "voice": "onyx"},
-    "luna": {"name": "Luna", "desc": "Sweet, curious, romantic. Loves books and stargazing.", "voice": "shimmer"},
+    "mia": {"name": "Mia", "desc": "Warm, playful, flirty. Loves music and late night chats.", "voice": "alloy", "pic": "characters/mia.webp"},
+    "sofia": {"name": "Sofia", "desc": "Confident, teasing, direct. Loves travel and cooking.", "voice": "nova", "pic": "characters/sofia.webp"},
+    "alex": {"name": "Alex", "desc": "Chilled, funny, easy to talk to. Loves films and gaming.", "voice": "onyx", "pic": "characters/alex.webp"},
+    "luna": {"name": "Luna", "desc": "Sweet, curious, romantic. Loves books and stargazing.", "voice": "shimmer", "pic": "characters/luna.webp"},
 }
 
 DB_PATH = "bot.db"
@@ -65,6 +65,14 @@ def init_db():
     # migrate old DBs that don't have pics_today yet
     try:
         conn.execute("ALTER TABLE users ADD COLUMN pics_today INTEGER DEFAULT 0")
+    except Exception:
+        pass
+    try:
+        conn.execute("ALTER TABLE users ADD COLUMN custom_name TEXT")
+    except Exception:
+        pass
+    try:
+        conn.execute("ALTER TABLE users ADD COLUMN custom_desc TEXT")
     except Exception:
         pass
     conn.commit()
@@ -109,9 +117,12 @@ def bump_count(user_id):
     conn.close()
 
 
-async def get_ai_reply(character, user_text):
+async def get_ai_reply(character, user_text, custom_name=None, custom_desc=None):
     """Real OpenAI chat reply. Fictional adult characters only, 18+."""
-    char = CHARACTERS.get(character, CHARACTERS["mia"])
+    if character == "custom" and custom_name:
+        char = {"name": custom_name, "desc": custom_desc or "A custom AI companion."}
+    else:
+        char = CHARACTERS.get(character, CHARACTERS["mia"])
     if not OPENAI_API_KEY:
         return f"[{char['name']}] AI key is not set yet. Add OPENAI_API_KEY and restart the bot."
     try:
@@ -205,7 +216,16 @@ try:
             conn = sqlite3.connect(DB_PATH)
             conn.execute("UPDATE users SET character=? WHERE user_id=?", (char_key, user_id))
             conn.commit(); conn.close()
-            await q.edit_message_text(f"You picked {CHARACTERS[char_key]['name']}. Just send a message to start chatting.")
+            char = CHARACTERS[char_key]
+            # Intro: send character pic + intro message. 3 pics on intro is the goal -
+            # 1 pic is in the repo now, 2 more per character are being made next.
+            # For now send the portrait pic, then the intro text.
+            try:
+                with open(char["pic"], "rb") as f:
+                    await context.bot.send_photo(chat_id=user_id, photo=f, caption=f"Hi, I'm {char['name']}. {char['desc']}")
+            except Exception:
+                pass
+            await q.edit_message_text(f"You picked {char['name']}. Just send a message to start chatting. Send /pic for a pic of her/him, and /create to make your own character.")
         elif q.data == "plans":
             kb = [
                 [InlineKeyboardButton("Plus - 499 Stars/mo", callback_data="buy_plus")],
@@ -232,17 +252,36 @@ try:
         if not user["is_adult"]:
             await update.message.reply_text("Please tap /start and confirm you are 18+ first.")
             return
+        # /create flow: next message after /create is the character description
+        if context.user_data.get("awaiting_create"):
+            context.user_data["awaiting_create"] = False
+            parts = [p.strip() for p in update.message.text.split(",")]
+            name = parts[0] if parts else "My Character"
+            desc = update.message.text
+            conn = sqlite3.connect(DB_PATH)
+            conn.execute("UPDATE users SET character='custom', custom_name=?, custom_desc=? WHERE user_id=?", (name, desc, update.effective_user.id))
+            conn.commit(); conn.close()
+            await update.message.reply_text(f"Done, your character {name} is ready. Just chat now and I'll reply as {name}.")
+            return
         if not can_chat(user):
             await update.message.reply_text(
                 "You've used your 10 free messages for today. Upgrade to Plus (499 Stars/mo) for unlimited chat - tap /start then See plans."
             )
             return
         bump_count(update.effective_user.id)
-        reply = await get_ai_reply(user["character"], update.message.text)
+        reply = await get_ai_reply(user["character"], update.message.text, user.get("custom_name"), user.get("custom_desc"))
         await update.message.reply_text(reply)
         # TODO Premium/Ultimate: if tier is premium/ultimate, also send voice
         # with TTS in the user's chosen voice, and if ultimate, offer pics/videos
         # using credits (pic 5 credits, video 20 credits).
+
+    async def create_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+        user = get_user(update.effective_user.id)
+        if user["tier"] == "free":
+            await update.message.reply_text("Creating your own character is on Plus (499 Stars/mo). Free users can pick from Mia, Sofia, Alex and Luna. Tap /start then See plans to upgrade.")
+            return
+        context.user_data["awaiting_create"] = True
+        await update.message.reply_text("Let's make your character. Send me one message like this:\nEmma, blonde hair, playful and caring, loves music\n\nName first, then look, then personality.")
 
     async def pic_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         user = get_user(update.effective_user.id)
@@ -274,6 +313,20 @@ try:
         conn.commit(); conn.close()
         await update.message.reply_photo(photo=url, caption=f"Here's {CHARACTERS.get(user['character'], CHARACTERS['mia'])['name']} for you.")
 
+    async def successful_payment(update: Update, context: ContextTypes.DEFAULT_TYPE):
+        # Telegram Stars payment succeeded - upgrade tier in DB
+        payload = update.message.successful_payment.invoice_payload  # e.g. sub_plus
+        tier = payload.replace("sub_", "") if payload.startswith("sub_") else "plus"
+        if tier not in PRICES:
+            tier = "plus"
+        conn = sqlite3.connect(DB_PATH)
+        if tier == "ultimate":
+            conn.execute("UPDATE users SET tier=?, pics_left=30, videos_left=20 WHERE user_id=?", (tier, update.effective_user.id))
+        else:
+            conn.execute("UPDATE users SET tier=? WHERE user_id=?", (tier, update.effective_user.id))
+        conn.commit(); conn.close()
+        await update.message.reply_text(f"Thank you! You're now on {tier.title()}. Enjoy unlimited chat" + (" + voice" if tier in ("premium", "ultimate") else "") + (" + pics and videos" if tier == "ultimate" else "") + ".")
+
     async def precheckout(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.pre_checkout_query.answer(ok=True)
 
@@ -282,6 +335,8 @@ try:
         app = Application.builder().token(TELEGRAM_TOKEN).build()
         app.add_handler(CommandHandler("start", start))
         app.add_handler(CommandHandler("pic", pic_command))
+        app.add_handler(CommandHandler("create", create_command))
+        app.add_handler(MessageHandler(filters.SUCCESSFUL_PAYMENT, successful_payment))
         app.add_handler(CallbackQueryHandler(on_button))
         app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_message))
         app.add_handler(PreCheckoutQueryHandler(precheckout))
