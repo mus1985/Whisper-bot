@@ -108,8 +108,11 @@ async def get_ai_reply(character, user_text):
     if not OPENAI_API_KEY:
         return f"[{char['name']}] AI key is not set yet. Add OPENAI_API_KEY and restart the bot."
     try:
+        import httpx
         from openai import AsyncOpenAI
-        client = AsyncOpenAI(api_key=OPENAI_API_KEY)
+        # Pass our own httpx client to avoid the openai/httpx 'proxies' clash
+        http_client = httpx.AsyncClient(timeout=60)
+        client = AsyncOpenAI(api_key=OPENAI_API_KEY, http_client=http_client)
         resp = await client.chat.completions.create(
             model="gpt-4o-mini",
             messages=[
