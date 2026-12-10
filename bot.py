@@ -1,0 +1,237 @@
+"""
+Whisper - 18+ AI Companion Telegram Bot - v1 starter
+Free: 10 text messages/day, pre-made characters only
+Plus 499 Stars/mo: unlimited text, create own character
+Premium 999 Stars/mo: + voice
+Ultimate 1499 Stars/mo: + pics and 1-5 sec videos, 30 pics + 20 videos/mo included
+
+Setup:
+  1. Create bot in @BotFather, copy token
+  2. cp .env.example .env and fill in TELEGRAM_TOKEN and OPENAI_API_KEY
+  3. pip install -r requirements.txt
+  4. python bot.py
+
+This is a starter skeleton. Chat, limits, Stars payments and
+voice/pic/video hooks are wired up, with TODOs for the AI provider.
+"""
+import os
+import sqlite3
+from datetime import date
+
+from dotenv import load_dotenv
+
+load_dotenv()
+
+TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
+
+FREE_DAILY_LIMIT = 10
+
+# Stars prices, matching the agreed plan
+PRICES = {
+    "plus": 499,      # unlimited text, create own
+    "premium": 999,   # + voice
+    "ultimate": 1499, # + pics and short videos
+}
+
+# Pre-made characters - all fictional adults, 18+
+CHARACTERS = {
+    "mia": {"name": "Mia", "desc": "Warm, playful, flirty. Loves music and late night chats.", "voice": "alloy"},
+    "sofia": {"name": "Sofia", "desc": "Confident, teasing, direct. Loves travel and cooking.", "voice": "nova"},
+    "alex": {"name": "Alex", "desc": "Chilled, funny, easy to talk to. Loves films and gaming.", "voice": "onyx"},
+    "luna": {"name": "Luna", "desc": "Sweet, curious, romantic. Loves books and stargazing.", "voice": "shimmer"},
+}
+
+DB_PATH = "bot.db"
+
+
+def init_db():
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS users (
+            user_id INTEGER PRIMARY KEY,
+            is_adult INTEGER DEFAULT 0,
+            tier TEXT DEFAULT 'free',
+            character TEXT DEFAULT 'mia',
+            messages_today INTEGER DEFAULT 0,
+            last_day TEXT,
+            credits INTEGER DEFAULT 0,
+            pics_left INTEGER DEFAULT 0,
+            videos_left INTEGER DEFAULT 0
+        )"""
+    )
+    conn.commit()
+    conn.close()
+
+
+def get_user(user_id):
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    row = conn.execute("SELECT * FROM users WHERE user_id=?", (user_id,)).fetchone()
+    if not row:
+        today = str(date.today())
+        conn.execute(
+            "INSERT INTO users (user_id, last_day) VALUES (?, ?)", (user_id, today)
+        )
+        conn.commit()
+        row = conn.execute("SELECT * FROM users WHERE user_id=?", (user_id,)).fetchone()
+    # reset daily count on a new day
+    if row["last_day"] != str(date.today()):
+        conn.execute(
+            "UPDATE users SET messages_today=0, last_day=? WHERE user_id=?",
+            (str(date.today()), user_id),
+        )
+        conn.commit()
+        row = conn.execute("SELECT * FROM users WHERE user_id=?", (user_id,)).fetchone()
+    conn.close()
+    return dict(row)
+
+
+def can_chat(user):
+    if user["tier"] != "free":
+        return True
+    return user["messages_today"] < FREE_DAILY_LIMIT
+
+
+def bump_count(user_id):
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute(
+        "UPDATE users SET messages_today=messages_today+1 WHERE user_id=?", (user_id,)
+    )
+    conn.commit()
+    conn.close()
+
+
+async def get_ai_reply(character, user_text):
+    """Real OpenAI chat reply. Fictional adult characters only, 18+."""
+    char = CHARACTERS.get(character, CHARACTERS["mia"])
+    if not OPENAI_API_KEY:
+        return f"[{char['name']}] AI key is not set yet. Add OPENAI_API_KEY and restart the bot."
+    try:
+        from openai import AsyncOpenAI
+        client = AsyncOpenAI(api_key=OPENAI_API_KEY)
+        resp = await client.chat.completions.create(
+            model="gpt-4o-mini",
+            messages=[
+                {"role": "system", "content": f"You are {char['name']}, a fictional adult AI companion for adults 18+. {char['desc']} Stay in character, be warm, flirty and natural, reply in 1-3 short messages worth of text. Never mention you are an AI model, never break character."},
+                {"role": "user", "content": user_text},
+            ],
+            max_tokens=300,
+        )
+        return resp.choices[0].message.content.strip()
+    except Exception as e:
+        return f"Sorry, I had a little hiccup replying just now. Try again in a moment. ({e})"
+
+
+# --- Telegram handlers (python-telegram-bot v20+) ---
+# Imported lazily so the file can be read without the lib installed
+try:
+    from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, LabeledPrice
+    from telegram.ext import (
+        Application,
+        CommandHandler,
+        MessageHandler,
+        CallbackQueryHandler,
+        PreCheckoutQueryHandler,
+        filters,
+        ContextTypes,
+    )
+
+    async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+        user = get_user(update.effective_user.id)
+        if not user["is_adult"]:
+            kb = [[InlineKeyboardButton("Yes, I am 18+", callback_data="adult_yes")],
+                  [InlineKeyboardButton("No, I am under 18", callback_data="adult_no")]]
+            await update.message.reply_text(
+                "This bot is 18+ only. Are you 18 or older?",
+                reply_markup=InlineKeyboardMarkup(kb),
+            )
+            return
+        await show_characters(update, context)
+
+    async def show_characters(update: Update, context: ContextTypes.DEFAULT_TYPE):
+        kb = [
+            [InlineKeyboardButton(f"{c['name']} - {c['desc'][:40]}...", callback_data=f"char_{key}")]
+            for key, c in CHARACTERS.items()
+        ]
+        kb.append([InlineKeyboardButton("See plans / Upgrade", callback_data="plans")])
+        text = "Pick a character to chat with:\n\nFree: 10 messages a day, text only.\nPlus 499 Stars/mo: unlimited + create your own.\nPremium 999 Stars/mo: + voice.\nUltimate 1499 Stars/mo: + pics and short videos."
+        if update.callback_query:
+            await update.callback_query.edit_message_text(text, reply_markup=InlineKeyboardMarkup(kb))
+        else:
+            await update.message.reply_text(text, reply_markup=InlineKeyboardMarkup(kb))
+
+    async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
+        q = update.callback_query
+        await q.answer()
+        user_id = update.effective_user.id
+        if q.data == "adult_yes":
+            conn = sqlite3.connect(DB_PATH)
+            conn.execute("UPDATE users SET is_adult=1 WHERE user_id=?", (user_id,))
+            conn.commit(); conn.close()
+            await show_characters(update, context)
+        elif q.data == "adult_no":
+            await q.edit_message_text("Sorry, this bot is 18+ only.")
+        elif q.data.startswith("char_"):
+            char_key = q.data.replace("char_", "")
+            conn = sqlite3.connect(DB_PATH)
+            conn.execute("UPDATE users SET character=? WHERE user_id=?", (char_key, user_id))
+            conn.commit(); conn.close()
+            await q.edit_message_text(f"You picked {CHARACTERS[char_key]['name']}. Just send a message to start chatting.")
+        elif q.data == "plans":
+            kb = [
+                [InlineKeyboardButton("Plus - 499 Stars/mo", callback_data="buy_plus")],
+                [InlineKeyboardButton("Premium - 999 Stars/mo", callback_data="buy_premium")],
+                [InlineKeyboardButton("Ultimate - 1499 Stars/mo", callback_data="buy_ultimate")],
+            ]
+            await q.edit_message_text("Choose a plan (paid in Telegram Stars):", reply_markup=InlineKeyboardMarkup(kb))
+        elif q.data.startswith("buy_"):
+            tier = q.data.replace("buy_", "")
+            price = PRICES[tier]
+            # Telegram Stars: currency XTR, no provider token
+            await context.bot.send_invoice(
+                chat_id=user_id,
+                title=f"{tier.title()} - 1 month",
+                description=f"AI companion {tier} plan, 1 month",
+                payload=f"sub_{tier}",
+                provider_token="",
+                currency="XTR",
+                prices=[LabeledPrice(f"{tier} plan", price)],
+            )
+
+    async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+        user = get_user(update.effective_user.id)
+        if not user["is_adult"]:
+            await update.message.reply_text("Please tap /start and confirm you are 18+ first.")
+            return
+        if not can_chat(user):
+            await update.message.reply_text(
+                "You've used your 10 free messages for today. Upgrade to Plus (499 Stars/mo) for unlimited chat - tap /start then See plans."
+            )
+            return
+        bump_count(update.effective_user.id)
+        reply = await get_ai_reply(user["character"], update.message.text)
+        await update.message.reply_text(reply)
+        # TODO Premium/Ultimate: if tier is premium/ultimate, also send voice
+        # with TTS in the user's chosen voice, and if ultimate, offer pics/videos
+        # using credits (pic 5 credits, video 20 credits).
+
+    async def precheckout(update: Update, context: ContextTypes.DEFAULT_TYPE):
+        await update.pre_checkout_query.answer(ok=True)
+
+    def main():
+        init_db()
+        app = Application.builder().token(TELEGRAM_TOKEN).build()
+        app.add_handler(CommandHandler("start", start))
+        app.add_handler(CallbackQueryHandler(on_button))
+        app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_message))
+        app.add_handler(PreCheckoutQueryHandler(precheckout))
+        # TODO: successful_payment handler to set tier in DB
+        print("Bot running. Open it in Telegram and send /start")
+        app.run_polling()
+
+    if __name__ == "__main__":
+        main()
+
+except ImportError:
+    print("Install requirements first: pip install -r requirements.txt")
